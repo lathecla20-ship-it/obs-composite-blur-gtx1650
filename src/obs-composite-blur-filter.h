@@ -13,8 +13,21 @@
 #include "obs-utils.h"
 
 #define PLUGIN_INFO                                                                                                 \
-	"<a href=\"https://github.com/finitesingularity/obs-composite-blur/\">Composite Blur</a> (" PROJECT_VERSION \
-	") by <a href=\"https://twitch.tv/finitesingularity\">FiniteSingularity</a>"
+	"<b>OBS Composite Blur Optimized – GTX 1650 Edition</b> (" PROJECT_VERSION                                  \
+	")<br>Based on <a href=\"https://github.com/finitesingularity/obs-composite-blur/\">Composite Blur</a> by " \
+	"<a href=\"https://twitch.tv/finitesingularity\">FiniteSingularity</a>"
+
+#define PERF_MODE_PERFORMANCE 0
+#define PERF_MODE_PERFORMANCE_LABEL "CompositeBlurFilter.PerfMode.Performance"
+#define PERF_MODE_BALANCED 1
+#define PERF_MODE_BALANCED_LABEL "CompositeBlurFilter.PerfMode.Balanced"
+#define PERF_MODE_QUALITY 2
+#define PERF_MODE_QUALITY_LABEL "CompositeBlurFilter.PerfMode.Quality"
+
+#define DEFAULT_KAWASE_PASSES 3.0
+#define DEFAULT_MAX_KAWASE_PASSES 6
+#define DEFAULT_MAX_BLUR_RADIUS 40.0
+#define DEFAULT_BLUR_RADIUS 8.0
 
 #define ALGO_NONE 0
 #define ALGO_NONE_LABEL "None"
@@ -142,8 +155,32 @@ struct composite_blur_filter_data {
 	gs_texrender_t *render;
 	gs_texrender_t *render2;
 	gs_texrender_t *background_texrender;
+	enum gs_color_format background_texrender_format;
 	// Renderer for composite render step
 	gs_texrender_t *composite_render;
+
+	// Reusable texrenders for optimization (zero per-frame VRAM allocs)
+	gs_texrender_t *downscale_texrender;
+	gs_texrender_t *kawase_residual_render;
+	gs_texrender_t *mask_source_render;
+	enum gs_color_format mask_source_render_format;
+
+	// Cached shader parameter handles (avoid per-frame string lookups)
+	gs_eparam_t *param_kawase_down_image;
+	gs_eparam_t *param_kawase_down_texel_step;
+	gs_eparam_t *param_kawase_up_image;
+	gs_eparam_t *param_kawase_up_texel_step;
+	gs_eparam_t *param_mix_image;
+	gs_eparam_t *param_mix_image2;
+	gs_eparam_t *param_mix_ratio;
+	gs_eparam_t *param_composite_image;
+
+	// OBS Performance Mode (GTX 1650 Optimizer)
+	int perf_mode;
+	int perf_mode_last;
+	float downscale_factor;
+	int max_kawase_passes;
+	float max_blur_radius;
 
 	// Renderers for vector blur
 	gs_texrender_t *vb_gradient;
@@ -372,6 +409,13 @@ static void load_source_mask_effect(composite_blur_filter_data_t *filter);
 static void load_circle_mask_effect(composite_blur_filter_data_t *filter);
 static void effect_mask_load_effect(composite_blur_filter_data_t *filter);
 
+static bool setting_perf_mode_modified(obs_properties_t *props,
+				       obs_property_t *p, obs_data_t *settings);
+static bool setting_perf_limits_modified(obs_properties_t *props,
+					 obs_property_t *p,
+					 obs_data_t *settings);
+static bool perf_restore_defaults_clicked(obs_properties_t *props,
+					  obs_property_t *p, void *data);
 static bool setting_effect_mask_source_filter_modified(obs_properties_t *props,
 						       obs_property_t *p,
 						       obs_data_t *settings);

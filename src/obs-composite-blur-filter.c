@@ -31,12 +31,20 @@ static const char *composite_blur_name(void *unused)
 
 static void composite_blur_defaults(obs_data_t *settings)
 {
-	obs_data_set_default_double(settings, "radius", 10.0);
+	obs_data_set_default_int(settings, "perf_mode", PERF_MODE_BALANCED);
+	obs_data_set_default_int(settings, "blur_algorithm", ALGO_DUAL_KAWASE);
+	obs_data_set_default_int(settings, "blur_type", TYPE_AREA);
+	obs_data_set_default_double(settings, "radius", DEFAULT_BLUR_RADIUS);
 	obs_data_set_default_string(
 		settings, "background",
 		obs_module_text("CompositeBlurFilter.Background.None"));
 	obs_data_set_default_int(settings, "passes", 1);
-	obs_data_set_default_int(settings, "kawase_passes", 10);
+	obs_data_set_default_double(settings, "kawase_passes",
+				    DEFAULT_KAWASE_PASSES);
+	obs_data_set_default_int(settings, "max_kawase_passes",
+				 DEFAULT_MAX_KAWASE_PASSES);
+	obs_data_set_default_double(settings, "max_blur_radius",
+				    DEFAULT_MAX_BLUR_RADIUS);
 	obs_data_set_default_string(
 		settings, "effect_mask_source_source",
 		obs_module_text("CompositeBlurFilter.EffectMask.Source.None"));
@@ -83,7 +91,7 @@ static void *composite_blur_create(obs_data_t *settings, obs_source_t *source)
 	signal_handler_t *sh = obs_source_get_signal_handler(filter->context);
 	signal_handler_connect_ref(sh, "rename", composite_blur_rename, filter);
 	filter->hotkey = OBS_INVALID_HOTKEY_PAIR_ID;
-	filter->radius = 0.0f;
+	filter->radius = (float)DEFAULT_BLUR_RADIUS;
 	filter->inactive_radius = 0.0f;
 	filter->radius_last = -1.0f;
 	filter->time = 0.0f;
@@ -91,11 +99,18 @@ static void *composite_blur_create(obs_data_t *settings, obs_source_t *source)
 	filter->passes = 1;
 	filter->center_x = 0.0f;
 	filter->center_y = 0.0f;
-	filter->blur_algorithm = ALGO_NONE;
+	filter->blur_algorithm = ALGO_DUAL_KAWASE;
 	filter->blur_algorithm_last = -1;
-	filter->blur_type = TYPE_NONE;
+	filter->blur_type = TYPE_AREA;
 	filter->blur_type_last = -1;
-	filter->kawase_passes = 1.0;
+	filter->kawase_passes = (float)DEFAULT_KAWASE_PASSES;
+	filter->perf_mode = PERF_MODE_BALANCED;
+	filter->perf_mode_last = -1;
+	filter->downscale_factor = 0.5f;
+	filter->max_kawase_passes = DEFAULT_MAX_KAWASE_PASSES;
+	filter->max_blur_radius = (float)DEFAULT_MAX_BLUR_RADIUS;
+	filter->background_texrender_format = GS_UNKNOWN;
+	filter->mask_source_render_format = GS_UNKNOWN;
 	filter->rendering = false;
 	filter->reload = true;
 	filter->video_render = NULL;
@@ -246,6 +261,21 @@ static void composite_blur_destroy(void *data)
 	if (filter->pixelate_texrender) {
 		gs_texrender_destroy(filter->pixelate_texrender);
 	}
+	if (filter->downscale_texrender) {
+		gs_texrender_destroy(filter->downscale_texrender);
+	}
+	if (filter->kawase_residual_render) {
+		gs_texrender_destroy(filter->kawase_residual_render);
+	}
+	if (filter->mask_source_render) {
+		gs_texrender_destroy(filter->mask_source_render);
+	}
+	if (filter->vb_gradient) {
+		gs_texrender_destroy(filter->vb_gradient);
+	}
+	if (filter->vb_smoothed_gradient) {
+		gs_texrender_destroy(filter->vb_smoothed_gradient);
+	}
 
 	if (filter->kernel_texture) {
 		gs_texture_destroy(filter->kernel_texture);
@@ -261,6 +291,10 @@ static void composite_blur_destroy(void *data)
 
 	if (filter->mask_source_source) {
 		obs_weak_source_release(filter->mask_source_source);
+	}
+
+	if (filter->vector_blur_source) {
+		obs_weak_source_release(filter->vector_blur_source);
 	}
 
 	if (filter->hotkey != OBS_INVALID_HOTKEY_PAIR_ID) {
@@ -316,8 +350,44 @@ static void composite_blur_update(void *data, obs_data_t *settings)
 {
 	struct composite_blur_filter_data *filter = data;
 
+	filter->perf_mode = (int)obs_data_get_int(settings, "perf_mode");
+	switch (filter->perf_mode) {
+	case PERF_MODE_PERFORMANCE:
+		filter->downscale_factor = 0.25f;
+		break;
+	case PERF_MODE_QUALITY:
+		filter->downscale_factor = 1.0f;
+		break;
+	case PERF_MODE_BALANCED:
+	default:
+		filter->perf_mode = PERF_MODE_BALANCED;
+		filter->downscale_factor = 0.5f;
+		break;
+	}
+	if (filter->perf_mode != filter->perf_mode_last) {
+		filter->perf_mode_last = filter->perf_mode;
+		filter->temporal_prior_stored = false;
+	}
+
+	filter->max_kawase_passes =
+		(int)obs_data_get_int(settings, "max_kawase_passes");
+	if (filter->max_kawase_passes < 1)
+		filter->max_kawase_passes = 1;
+	if (filter->max_kawase_passes > 16)
+		filter->max_kawase_passes = 16;
+
+	filter->max_blur_radius =
+		(float)obs_data_get_double(settings, "max_blur_radius");
+	if (filter->max_blur_radius < 1.0f)
+		filter->max_blur_radius = 1.0f;
+	if (filter->max_blur_radius > 100.0f)
+		filter->max_blur_radius = 100.0f;
+
 	filter->blur_algorithm =
 		(int)obs_data_get_int(settings, "blur_algorithm");
+	if (filter->blur_algorithm == ALGO_NONE) {
+		filter->blur_algorithm = ALGO_DUAL_KAWASE;
+	}
 
 	if (filter->blur_algorithm != filter->blur_algorithm_last) {
 		filter->blur_algorithm_last = filter->blur_algorithm;
@@ -325,6 +395,9 @@ static void composite_blur_update(void *data, obs_data_t *settings)
 	}
 
 	filter->blur_type = (int)obs_data_get_int(settings, "blur_type");
+	if (filter->blur_type == TYPE_NONE) {
+		filter->blur_type = TYPE_AREA;
+	}
 
 	if (filter->blur_type != filter->blur_type_last) {
 		filter->blur_type_last = filter->blur_type;
@@ -510,9 +583,27 @@ static void composite_blur_update(void *data, obs_data_t *settings)
 		obs_data_get_bool(settings, "effect_mask_rect_invert");
 
 	filter->radius = (float)obs_data_get_double(settings, "radius");
+	if (filter->radius < 0.0f) {
+		filter->radius = 0.0f;
+	}
+	if ((filter->blur_algorithm == ALGO_GAUSSIAN ||
+	     filter->blur_algorithm == ALGO_BOX) &&
+	    filter->radius > filter->max_blur_radius) {
+		filter->radius = filter->max_blur_radius;
+	}
 	filter->passes = (int)obs_data_get_int(settings, "passes");
+	if (filter->passes < 1) {
+		filter->passes = 1;
+	}
 	filter->kawase_passes =
 		(float)obs_data_get_double(settings, "kawase_passes");
+	if (filter->kawase_passes < 0.0f) {
+		filter->kawase_passes = 0.0f;
+	}
+	if (filter->blur_algorithm == ALGO_DUAL_KAWASE &&
+	    filter->kawase_passes > filter->max_blur_radius) {
+		filter->kawase_passes = filter->max_blur_radius;
+	}
 
 	filter->center_x = (float)obs_data_get_double(settings, "center_x");
 	filter->center_y = (float)obs_data_get_double(settings, "center_y");
@@ -588,8 +679,36 @@ static void composite_blur_update(void *data, obs_data_t *settings)
 	}
 }
 
-static void get_input_source(composite_blur_filter_data_t *filter)
+static uint32_t compute_scaled_dim(uint32_t full_dim, float scale)
 {
+	if (full_dim == 0) {
+		return 0;
+	}
+	if (scale >= 0.999f || full_dim <= 16) {
+		return full_dim;
+	}
+	uint32_t scaled = (uint32_t)floorf((float)full_dim * scale + 0.5f);
+	if (scaled < 16) {
+		scaled = full_dim < 16 ? full_dim : 16;
+	}
+	if (scaled > full_dim) {
+		scaled = full_dim;
+	}
+	// Keep dimensions even when > 2 for optimal GPU/shader alignment
+	if (scaled > 2 && (scaled & 1u)) {
+		scaled &= ~1u;
+	}
+	return scaled < 1 ? 1 : scaled;
+}
+
+static void get_input_source_scaled(composite_blur_filter_data_t *filter,
+				    uint32_t target_w, uint32_t target_h)
+{
+	obs_source_t *target = obs_filter_get_target(filter->context);
+	if (!target || target_w == 0 || target_h == 0) {
+		return;
+	}
+
 	// Use the OBS default effect file as our effect.
 	gs_effect_t *pass_through = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 
@@ -601,8 +720,7 @@ static void get_input_source(composite_blur_filter_data_t *filter)
 	};
 
 	const enum gs_color_space source_space = obs_source_get_color_space(
-		obs_filter_get_target(filter->context),
-		OBS_COUNTOF(preferred_spaces), preferred_spaces);
+		target, OBS_COUNTOF(preferred_spaces), preferred_spaces);
 
 	const enum gs_color_format format =
 		gs_get_format_from_space(source_space);
@@ -612,30 +730,95 @@ static void get_input_source(composite_blur_filter_data_t *filter)
 		create_or_reset_texrender(filter->input_texrender);
 
 	// Start the rendering process with our correct color space params,
-	// And set up your texrender to recieve the created texture.
+	// And set up your texrender to receive the created texture.
 	if (obs_source_process_filter_begin_with_color_space(
 		    filter->context, format, source_space,
 		    OBS_ALLOW_DIRECT_RENDERING) &&
-	    gs_texrender_begin(filter->input_texrender, filter->width,
-			       filter->height)) {
+	    gs_texrender_begin(filter->input_texrender, target_w, target_h)) {
 
 		set_blending_parameters();
-		gs_ortho(0.0f, (float)filter->width, 0.0f,
-			 (float)filter->height, -100.0f, 100.0f);
+		gs_ortho(0.0f, (float)target_w, 0.0f, (float)target_h, -100.0f,
+			 100.0f);
 		// The incoming source is pre-multiplied alpha, so use the
 		// OBS default effect "DrawAlphaDivide" technique to convert
 		// the colors back into non-pre-multiplied space.
 		obs_source_process_filter_tech_end(filter->context,
-						   pass_through, filter->width,
-						   filter->height,
-						   "DrawAlphaDivide");
+						   pass_through, target_w,
+						   target_h, "DrawAlphaDivide");
 		gs_texrender_end(filter->input_texrender);
 		gs_blend_state_pop();
 	}
 }
 
+static void downsample_texture_to_texrender(gs_texture_t *src,
+					    gs_texrender_t **dest, uint32_t w,
+					    uint32_t h)
+{
+	if (!src || !dest || w == 0 || h == 0) {
+		return;
+	}
+	gs_effect_t *pass_through = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	if (!pass_through) {
+		return;
+	}
+	*dest = create_or_reset_texrender(*dest);
+	gs_eparam_t *image = gs_effect_get_param_by_name(pass_through, "image");
+	gs_effect_set_texture(image, src);
+	set_blending_parameters();
+	if (gs_texrender_begin(*dest, w, h)) {
+		gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+		while (gs_effect_loop(pass_through, "Draw"))
+			gs_draw_sprite(src, 0, w, h);
+		gs_texrender_end(*dest);
+	}
+	gs_blend_state_pop();
+}
+
+static bool should_skip_zero_blur(composite_blur_filter_data_t *filter)
+{
+	// Never skip if compositing with a background, using a mask, or transitioning
+	if (filter->has_background_source ||
+	    filter->mask_type != EFFECT_MASK_TYPE_NONE) {
+		return false;
+	}
+	if (move_get_transition_filter) {
+		obs_source_t *filter_to = NULL;
+		if (move_get_transition_filter(filter->context, &filter_to) >
+		    0.0f) {
+			return false;
+		}
+	}
+
+	switch (filter->blur_algorithm) {
+	case ALGO_DUAL_KAWASE:
+		return filter->kawase_passes <= 0.01f;
+	case ALGO_GAUSSIAN:
+		if (filter->blur_type == TYPE_VECTOR) {
+			return fabsf(filter->vector_blur_amount) <= 0.01f;
+		}
+		return filter->radius <= 0.01f;
+	case ALGO_BOX:
+		return filter->radius <= 0.01f;
+	default:
+		return false;
+	}
+}
+
 static void draw_output_to_source(composite_blur_filter_data_t *filter)
 {
+	obs_source_t *target = obs_filter_get_target(filter->context);
+	if (!target || !filter->output_texrender || !filter->output_effect) {
+		obs_source_skip_video_filter(filter->context);
+		return;
+	}
+
+	gs_texture_t *texture =
+		gs_texrender_get_texture(filter->output_texrender);
+	if (!texture) {
+		obs_source_skip_video_filter(filter->context);
+		return;
+	}
+
 	const enum gs_color_space preferred_spaces[] = {
 		GS_CS_SRGB,
 		GS_CS_SRGB_16F,
@@ -643,8 +826,7 @@ static void draw_output_to_source(composite_blur_filter_data_t *filter)
 	};
 
 	const enum gs_color_space source_space = obs_source_get_color_space(
-		obs_filter_get_target(filter->context),
-		OBS_COUNTOF(preferred_spaces), preferred_spaces);
+		target, OBS_COUNTOF(preferred_spaces), preferred_spaces);
 
 	const enum gs_color_format format =
 		gs_get_format_from_space(source_space);
@@ -655,8 +837,6 @@ static void draw_output_to_source(composite_blur_filter_data_t *filter)
 		return;
 	}
 
-	gs_texture_t *texture =
-		gs_texrender_get_texture(filter->output_texrender);
 	gs_effect_t *pass_through = filter->output_effect;
 
 	if (filter->param_output_image) {
@@ -677,33 +857,100 @@ static void composite_blur_video_render(void *data, gs_effect_t *effect)
 	UNUSED_PARAMETER(effect);
 	struct composite_blur_filter_data *filter = data;
 
+	// Smart OBS API-compliant guards: skip if disabled, target missing,
+	// recursive render, zero dimensions, or no active blur callback.
+	if (!obs_source_enabled(filter->context)) {
+		obs_source_skip_video_filter(filter->context);
+		return;
+	}
+
+	obs_source_t *target = obs_filter_get_target(filter->context);
+	if (!target || filter->rendering || filter->width == 0 ||
+	    filter->height == 0 || !filter->video_render) {
+		obs_source_skip_video_filter(filter->context);
+		return;
+	}
+
+	// Zero-blur fast bypass: avoid all GPU passes when blur radius is 0
+	if (should_skip_zero_blur(filter)) {
+		obs_source_skip_video_filter(filter->context);
+		return;
+	}
+
 	if (filter->rendered) {
 		draw_output_to_source(filter);
 		return;
 	}
 
-	if (filter->rendering || filter->width == 0 || filter->height == 0) {
-		obs_source_skip_video_filter(filter->context);
-		return;
-	}
-
 	filter->rendering = true;
 
-	if (filter->video_render) {
-		// 1. Get the input source as a texture renderer
-		//    accessed as filter->input_texrender after call
-		get_input_source(filter);
+	const uint32_t full_w = filter->width;
+	const uint32_t full_h = filter->height;
+	const uint32_t proc_w =
+		compute_scaled_dim(full_w, filter->downscale_factor);
+	const uint32_t proc_h =
+		compute_scaled_dim(full_h, filter->downscale_factor);
+	const bool use_downscale = (proc_w < full_w || proc_h < full_h);
 
-		// 2. Apply effect to texture, and render texture to video
+	if (use_downscale && filter->mask_type == EFFECT_MASK_TYPE_NONE) {
+		// Fast path (no mask): capture source directly at reduced resolution,
+		// run blur entirely on reduced textures, then hardware-upscale in final pass.
+		get_input_source_scaled(filter, proc_w, proc_h);
+
+		filter->width = proc_w;
+		filter->height = proc_h;
+		filter->uv_size.x = (float)proc_w;
+		filter->uv_size.y = (float)proc_h;
+
 		filter->video_render(filter);
 
-		// 3. Apply mask to texture if one is selected by the user.
+		filter->width = full_w;
+		filter->height = full_h;
+		filter->uv_size.x = (float)full_w;
+		filter->uv_size.y = (float)full_h;
+
+		draw_output_to_source(filter);
+		filter->rendered = true;
+	} else if (use_downscale) {
+		// Mask-preserving downscale path: keep full-res sharp input for unmasked
+		// region, blur a downscaled copy, then composite at full resolution.
+		get_input_source_scaled(filter, full_w, full_h);
+
+		gs_texture_t *full_input_tex =
+			gs_texrender_get_texture(filter->input_texrender);
+		downsample_texture_to_texrender(full_input_tex,
+						&filter->downscale_texrender,
+						proc_w, proc_h);
+
+		gs_texrender_t *orig_input = filter->input_texrender;
+		filter->input_texrender = filter->downscale_texrender;
+		filter->width = proc_w;
+		filter->height = proc_h;
+		filter->uv_size.x = (float)proc_w;
+		filter->uv_size.y = (float)proc_h;
+
+		filter->video_render(filter);
+
+		// Restore texrender pointer (preserving any internal swaps safely)
+		filter->downscale_texrender = filter->input_texrender;
+		filter->input_texrender = orig_input;
+		filter->width = full_w;
+		filter->height = full_h;
+		filter->uv_size.x = (float)full_w;
+		filter->uv_size.y = (float)full_h;
+
+		apply_effect_mask(filter);
+		draw_output_to_source(filter);
+		filter->rendered = true;
+	} else {
+		// 100% Quality path (native resolution)
+		get_input_source_scaled(filter, full_w, full_h);
+		filter->video_render(filter);
+
 		if (filter->mask_type != EFFECT_MASK_TYPE_NONE) {
-			// Swap output and render
 			apply_effect_mask(filter);
 		}
 
-		// 4. Draw result (filter->output_texrender) to source
 		draw_output_to_source(filter);
 		filter->rendered = true;
 	}
@@ -736,7 +983,6 @@ static void apply_effect_mask_source(composite_blur_filter_data_t *filter)
 {
 	// Get source
 	gs_texture_t *alpha_texture = NULL;
-	gs_texrender_t *source_render = NULL;
 	if (filter->mask_type == EFFECT_MASK_TYPE_SOURCE) {
 		obs_source_t *source =
 			filter->mask_source_source
@@ -744,6 +990,13 @@ static void apply_effect_mask_source(composite_blur_filter_data_t *filter)
 					  filter->mask_source_source)
 				: NULL;
 		if (!source) {
+			return;
+		}
+
+		uint32_t base_width = obs_source_get_width(source);
+		uint32_t base_height = obs_source_get_height(source);
+		if (base_width == 0 || base_height == 0) {
+			obs_source_release(source);
 			return;
 		}
 
@@ -758,14 +1011,25 @@ static void apply_effect_mask_source(composite_blur_filter_data_t *filter)
 		const enum gs_color_format format =
 			gs_get_format_from_space(space);
 
-		// Set up a tex renderer for source
-		source_render = gs_texrender_create(format, GS_ZS_NONE);
-		uint32_t base_width = obs_source_get_width(source);
-		uint32_t base_height = obs_source_get_height(source);
+		// Reuse persistent mask_source_render (only recreate if format changes)
+		if (!filter->mask_source_render ||
+		    filter->mask_source_render_format != format) {
+			if (filter->mask_source_render) {
+				gs_texrender_destroy(
+					filter->mask_source_render);
+			}
+			filter->mask_source_render =
+				gs_texrender_create(format, GS_ZS_NONE);
+			filter->mask_source_render_format = format;
+		} else {
+			gs_texrender_reset(filter->mask_source_render);
+		}
+
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 		if (gs_texrender_begin_with_color_space(
-			    source_render, base_width, base_height, space)) {
+			    filter->mask_source_render, base_width, base_height,
+			    space)) {
 			const float w = (float)base_width;
 			const float h = (float)base_height;
 			struct vec4 clear_color;
@@ -773,11 +1037,12 @@ static void apply_effect_mask_source(composite_blur_filter_data_t *filter)
 			gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
 			gs_ortho(0.0f, w, 0.0f, h, -100.0f, 100.0f);
 			obs_source_video_render(source);
-			gs_texrender_end(source_render);
+			gs_texrender_end(filter->mask_source_render);
 		}
 		gs_blend_state_pop();
 		obs_source_release(source);
-		alpha_texture = gs_texrender_get_texture(source_render);
+		alpha_texture =
+			gs_texrender_get_texture(filter->mask_source_render);
 	} else if (filter->mask_type == EFFECT_MASK_TYPE_IMAGE &&
 		   filter->mask_image_texture) {
 		alpha_texture = filter->mask_image_texture;
@@ -795,7 +1060,6 @@ static void apply_effect_mask_source(composite_blur_filter_data_t *filter)
 		gs_texrender_get_texture(filter->render);
 
 	if (!effect || !texture || !filtered_texture) {
-		gs_texrender_destroy(source_render);
 		return;
 	}
 	gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
@@ -847,7 +1111,6 @@ static void apply_effect_mask_source(composite_blur_filter_data_t *filter)
 		gs_texrender_end(filter->output_texrender);
 	}
 	texture = gs_texrender_get_texture(filter->output_texrender);
-	gs_texrender_destroy(source_render);
 	gs_blend_state_pop();
 }
 
@@ -1114,19 +1377,67 @@ static obs_properties_t *composite_blur_properties(void *data)
 	obs_properties_t *props = obs_properties_create();
 	obs_properties_set_param(props, filter, NULL);
 
+	// OBS PERFORMANCE MODE section (GTX 1650 Optimizer)
+	obs_properties_t *perf_group = obs_properties_create();
+
+	obs_property_t *perf_mode_list = obs_properties_add_list(
+		perf_group, "perf_mode",
+		obs_module_text("CompositeBlurFilter.PerfMode"),
+		OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(perf_mode_list,
+				  obs_module_text(PERF_MODE_PERFORMANCE_LABEL),
+				  PERF_MODE_PERFORMANCE);
+	obs_property_list_add_int(perf_mode_list,
+				  obs_module_text(PERF_MODE_BALANCED_LABEL),
+				  PERF_MODE_BALANCED);
+	obs_property_list_add_int(perf_mode_list,
+				  obs_module_text(PERF_MODE_QUALITY_LABEL),
+				  PERF_MODE_QUALITY);
+	obs_property_set_modified_callback(perf_mode_list,
+					   setting_perf_mode_modified);
+
+	obs_properties_add_text(
+		perf_group, "perf_mode_info",
+		obs_module_text("CompositeBlurFilter.PerfMode.Info.Balanced"),
+		OBS_TEXT_INFO);
+
+	obs_property_t *max_kawase_prop = obs_properties_add_int_slider(
+		perf_group, "max_kawase_passes",
+		obs_module_text("CompositeBlurFilter.PerfMode.MaxPasses"), 1,
+		16, 1);
+	obs_property_set_modified_callback(max_kawase_prop,
+					   setting_perf_limits_modified);
+
+	obs_property_t *max_radius_prop = obs_properties_add_float_slider(
+		perf_group, "max_blur_radius",
+		obs_module_text("CompositeBlurFilter.PerfMode.MaxRadius"), 1.0,
+		100.0, 0.5);
+	obs_property_float_set_suffix(max_radius_prop, "px");
+	obs_property_set_modified_callback(max_radius_prop,
+					   setting_perf_limits_modified);
+
+	obs_properties_add_button2(
+		perf_group, "perf_restore_defaults",
+		obs_module_text("CompositeBlurFilter.PerfMode.RestoreDefaults"),
+		perf_restore_defaults_clicked, data);
+
+	obs_properties_add_group(props, "obs_performance_mode",
+				 "OBS PERFORMANCE MODE", OBS_GROUP_NORMAL,
+				 perf_group);
+
 	obs_property_t *blur_algorithms = obs_properties_add_list(
 		props, "blur_algorithm",
 		obs_module_text("CompositeBlurFilter.BlurAlgorithm"),
 		OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 
 	obs_property_list_add_int(blur_algorithms,
+				  obs_module_text(ALGO_DUAL_KAWASE_LABEL),
+				  ALGO_DUAL_KAWASE);
+	obs_property_list_add_int(blur_algorithms,
 				  obs_module_text(ALGO_GAUSSIAN_LABEL),
 				  ALGO_GAUSSIAN);
 	obs_property_list_add_int(blur_algorithms,
 				  obs_module_text(ALGO_BOX_LABEL), ALGO_BOX);
-	obs_property_list_add_int(blur_algorithms,
-				  obs_module_text(ALGO_DUAL_KAWASE_LABEL),
-				  ALGO_DUAL_KAWASE);
 	obs_property_list_add_int(blur_algorithms,
 				  obs_module_text(ALGO_PIXELATE_LABEL),
 				  ALGO_PIXELATE);
@@ -1322,7 +1633,7 @@ static obs_properties_t *composite_blur_properties(void *data)
 	p = obs_properties_add_float_slider(
 		props, "kawase_passes",
 		obs_module_text("CompositeBlurFilter.DualKawase.Passes"), 0.0,
-		1025.0, 0.01);
+		DEFAULT_MAX_BLUR_RADIUS, 0.05);
 	obs_property_float_set_suffix(p, "px");
 
 	p = obs_properties_add_float_slider(
@@ -1624,6 +1935,101 @@ static obs_properties_t *composite_blur_properties(void *data)
 	return props;
 }
 
+static bool setting_perf_mode_modified(obs_properties_t *props,
+				       obs_property_t *p, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(p);
+	int perf_mode = (int)obs_data_get_int(settings, "perf_mode");
+	obs_property_t *info_prop = obs_properties_get(props, "perf_mode_info");
+	if (info_prop) {
+		switch (perf_mode) {
+		case PERF_MODE_PERFORMANCE:
+			obs_property_set_description(
+				info_prop,
+				obs_module_text(
+					"CompositeBlurFilter.PerfMode.Info.Performance"));
+			break;
+		case PERF_MODE_QUALITY:
+			obs_property_set_description(
+				info_prop,
+				obs_module_text(
+					"CompositeBlurFilter.PerfMode.Info.Quality"));
+			break;
+		case PERF_MODE_BALANCED:
+		default:
+			obs_property_set_description(
+				info_prop,
+				obs_module_text(
+					"CompositeBlurFilter.PerfMode.Info.Balanced"));
+			break;
+		}
+	}
+	return true;
+}
+
+static bool setting_perf_limits_modified(obs_properties_t *props,
+					 obs_property_t *p,
+					 obs_data_t *settings)
+{
+	UNUSED_PARAMETER(p);
+	double max_radius = obs_data_get_double(settings, "max_blur_radius");
+	if (max_radius < 1.0)
+		max_radius = 1.0;
+	if (max_radius > 100.0)
+		max_radius = 100.0;
+
+	obs_property_t *kawase_prop =
+		obs_properties_get(props, "kawase_passes");
+	if (kawase_prop) {
+		obs_property_float_set_limits(kawase_prop, 0.0, max_radius,
+					      0.05);
+	}
+
+	int blur_algorithm = (int)obs_data_get_int(settings, "blur_algorithm");
+	if (blur_algorithm == ALGO_GAUSSIAN || blur_algorithm == ALGO_BOX) {
+		obs_property_t *radius_prop =
+			obs_properties_get(props, "radius");
+		if (radius_prop) {
+			obs_property_float_set_limits(radius_prop, 0.0,
+						      max_radius, 0.1);
+		}
+	}
+	return true;
+}
+
+static bool perf_restore_defaults_clicked(obs_properties_t *props,
+					  obs_property_t *p, void *data)
+{
+	UNUSED_PARAMETER(p);
+	composite_blur_filter_data_t *filter = data;
+	if (!filter || !filter->context) {
+		return false;
+	}
+
+	obs_data_t *settings = obs_source_get_settings(filter->context);
+	if (!settings) {
+		return false;
+	}
+
+	obs_data_set_int(settings, "perf_mode", PERF_MODE_BALANCED);
+	obs_data_set_int(settings, "blur_algorithm", ALGO_DUAL_KAWASE);
+	obs_data_set_int(settings, "blur_type", TYPE_AREA);
+	obs_data_set_double(settings, "kawase_passes", DEFAULT_KAWASE_PASSES);
+	obs_data_set_int(settings, "max_kawase_passes",
+			 DEFAULT_MAX_KAWASE_PASSES);
+	obs_data_set_double(settings, "max_blur_radius",
+			    DEFAULT_MAX_BLUR_RADIUS);
+	obs_data_set_double(settings, "radius", DEFAULT_BLUR_RADIUS);
+	obs_data_set_int(settings, "passes", 1);
+
+	obs_source_update(filter->context, settings);
+	setting_perf_mode_modified(props, NULL, settings);
+	setting_perf_limits_modified(props, NULL, settings);
+	setting_blur_algorithm_modified(data, props, NULL, settings);
+	obs_data_release(settings);
+	return true;
+}
+
 static bool setting_effect_mask_source_filter_modified(obs_properties_t *props,
 						       obs_property_t *p,
 						       obs_data_t *settings)
@@ -1770,6 +2176,12 @@ static bool setting_blur_algorithm_modified(void *data, obs_properties_t *props,
 	UNUSED_PARAMETER(p);
 	UNUSED_PARAMETER(data);
 	int blur_algorithm = (int)obs_data_get_int(settings, "blur_algorithm");
+	double max_radius = obs_data_get_double(settings, "max_blur_radius");
+	if (max_radius < 1.0)
+		max_radius = DEFAULT_MAX_BLUR_RADIUS;
+	if (max_radius > 100.0)
+		max_radius = 100.0;
+
 	switch (blur_algorithm) {
 	case ALGO_GAUSSIAN:
 		setting_visibility("radius", true, props);
@@ -1789,7 +2201,7 @@ static bool setting_blur_algorithm_modified(void *data, obs_properties_t *props,
 
 		set_blur_radius_settings(
 			obs_module_text("CompositeBlurFilter.Radius"), 0.0f,
-			80.01f, 0.1f, props);
+			(float)max_radius, 0.1f, props);
 		set_gaussian_blur_types(props);
 		break;
 	case ALGO_BOX:
@@ -1810,7 +2222,7 @@ static bool setting_blur_algorithm_modified(void *data, obs_properties_t *props,
 
 		set_blur_radius_settings(
 			obs_module_text("CompositeBlurFilter.Radius"), 0.0f,
-			100.01f, 0.1f, props);
+			(float)max_radius, 0.1f, props);
 		set_box_blur_types(props);
 		break;
 	case ALGO_DUAL_KAWASE:
@@ -1828,6 +2240,14 @@ static bool setting_blur_algorithm_modified(void *data, obs_properties_t *props,
 		setting_visibility("pixelate_animate", false, props);
 		setting_visibility("pixelate_time", false, props);
 		setting_visibility("pixelate_animation_speed", false, props);
+		{
+			obs_property_t *kp =
+				obs_properties_get(props, "kawase_passes");
+			if (kp) {
+				obs_property_float_set_limits(kp, 0.0,
+							      max_radius, 0.05);
+			}
+		}
 		set_dual_kawase_blur_types(props);
 		obs_data_set_int(settings, "blur_type", TYPE_AREA);
 		settings_blur_area(props, settings);
@@ -2166,6 +2586,8 @@ static void load_composite_effect(composite_blur_filter_data_t *filter)
 							    : errors));
 		bfree(errors);
 	} else {
+		filter->param_background = NULL;
+		filter->param_composite_image = NULL;
 		size_t effect_count =
 			gs_effect_get_num_params(filter->composite_effect);
 		for (size_t effect_index = 0; effect_index < effect_count;
@@ -2176,6 +2598,8 @@ static void load_composite_effect(composite_blur_filter_data_t *filter)
 			gs_effect_get_param_info(param, &info);
 			if (strcmp(info.name, "background") == 0) {
 				filter->param_background = param;
+			} else if (strcmp(info.name, "image") == 0) {
+				filter->param_composite_image = param;
 			}
 		}
 	}
@@ -2376,6 +2800,9 @@ static void load_mix_effect(composite_blur_filter_data_t *filter)
 							    : errors));
 		bfree(errors);
 	} else {
+		filter->param_mix_image = NULL;
+		filter->param_mix_image2 = NULL;
+		filter->param_mix_ratio = NULL;
 		size_t effect_count =
 			gs_effect_get_num_params(filter->mix_effect);
 		for (size_t effect_index = 0; effect_index < effect_count;
@@ -2384,6 +2811,13 @@ static void load_mix_effect(composite_blur_filter_data_t *filter)
 				filter->mix_effect, effect_index);
 			struct gs_effect_param_info info;
 			gs_effect_get_param_info(param, &info);
+			if (strcmp(info.name, "image") == 0) {
+				filter->param_mix_image = param;
+			} else if (strcmp(info.name, "image2") == 0) {
+				filter->param_mix_image2 = param;
+			} else if (strcmp(info.name, "ratio") == 0) {
+				filter->param_mix_ratio = param;
+			}
 		}
 	}
 }
@@ -2441,6 +2875,12 @@ void get_background(composite_blur_filter_data_t *data)
 
 	//gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 	if (source) {
+		uint32_t base_width = obs_source_get_base_width(source);
+		uint32_t base_height = obs_source_get_base_height(source);
+		if (base_width == 0 || base_height == 0) {
+			obs_source_release(source);
+			return;
+		}
 		const enum gs_color_space preferred_spaces[] = {
 			GS_CS_SRGB,
 			GS_CS_SRGB_16F,
@@ -2449,16 +2889,24 @@ void get_background(composite_blur_filter_data_t *data)
 		const enum gs_color_space space = obs_source_get_color_space(
 			data->context, OBS_COUNTOF(preferred_spaces),
 			preferred_spaces);
-		// const enum gs_color_format format =
-		// 	gs_get_format_from_space(space);
+		const enum gs_color_format format =
+			gs_get_format_from_space(space);
 
-		data->background_texrender =
-			create_or_reset_texrender(data->background_texrender);
-		uint32_t base_width = obs_source_get_base_width(source);
-		uint32_t base_height = obs_source_get_base_height(source);
+		if (!data->background_texrender ||
+		    data->background_texrender_format != format) {
+			if (data->background_texrender) {
+				gs_texrender_destroy(
+					data->background_texrender);
+			}
+			data->background_texrender =
+				gs_texrender_create(format, GS_ZS_NONE);
+			data->background_texrender_format = format;
+		} else {
+			gs_texrender_reset(data->background_texrender);
+		}
+
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-		//set_blending_parameters();
 		if (gs_texrender_begin_with_color_space(
 			    data->background_texrender, base_width, base_height,
 			    space)) {
@@ -2487,7 +2935,14 @@ gs_texture_t *blend_composite(gs_texture_t *texture,
 				 : NULL;
 
 	gs_effect_t *composite_effect = data->composite_effect;
-	if (source) {
+	if (source && composite_effect) {
+		uint32_t base_width = obs_source_get_base_width(source);
+		uint32_t base_height = obs_source_get_base_height(source);
+		if (base_width == 0 || base_height == 0) {
+			obs_source_release(source);
+			return texture;
+		}
+
 		const enum gs_color_space preferred_spaces[] = {
 			GS_CS_SRGB,
 			GS_CS_SRGB_16F,
@@ -2499,16 +2954,25 @@ gs_texture_t *blend_composite(gs_texture_t *texture,
 		const enum gs_color_format format =
 			gs_get_format_from_space(space);
 
-		// Set up a tex renderer for source
-		gs_texrender_t *source_render =
-			gs_texrender_create(format, GS_ZS_NONE);
-		uint32_t base_width = obs_source_get_base_width(source);
-		uint32_t base_height = obs_source_get_base_height(source);
+		// Reuse persistent background_texrender (eliminates per-frame VRAM alloc/free)
+		if (!data->background_texrender ||
+		    data->background_texrender_format != format) {
+			if (data->background_texrender) {
+				gs_texrender_destroy(
+					data->background_texrender);
+			}
+			data->background_texrender =
+				gs_texrender_create(format, GS_ZS_NONE);
+			data->background_texrender_format = format;
+		} else {
+			gs_texrender_reset(data->background_texrender);
+		}
+
 		gs_blend_state_push();
 		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-		//set_blending_parameters();
 		if (gs_texrender_begin_with_color_space(
-			    source_render, base_width, base_height, space)) {
+			    data->background_texrender, base_width, base_height,
+			    space)) {
 			const float w = (float)base_width;
 			const float h = (float)base_height;
 			struct vec4 clear_color;
@@ -2518,39 +2982,28 @@ gs_texture_t *blend_composite(gs_texture_t *texture,
 			gs_ortho(0.0f, w, 0.0f, h, -100.0f, 100.0f);
 
 			obs_source_video_render(source);
-			gs_texrender_end(source_render);
+			gs_texrender_end(data->background_texrender);
 		}
 		gs_blend_state_pop();
 		obs_source_release(source);
-		gs_texture_t *tex = gs_texrender_get_texture(source_render);
+		gs_texture_t *tex =
+			gs_texrender_get_texture(data->background_texrender);
+		if (!tex) {
+			return texture;
+		}
 
 		if (data->param_background) {
 			gs_effect_set_texture_srgb(data->param_background, tex);
 		}
 		gs_eparam_t *image =
-			gs_effect_get_param_by_name(composite_effect, "image");
+			data->param_composite_image
+				? data->param_composite_image
+				: gs_effect_get_param_by_name(composite_effect,
+							      "image");
 		gs_effect_set_texture(image, texture);
 
 		data->composite_render =
 			create_or_reset_texrender(data->composite_render);
-
-		//set_blending_parameters();
-
-		//gs_blend_state_push();
-		//gs_blend_function(GS_BLEND_ONE, GS_BLEND_SRCALPHA);
-
-		//if (gs_texrender_begin(data->composite_render, data->width,
-		//		       data->height)) {
-		//	gs_ortho(0.0f, (float)data->width, 0.0f,
-		//		 (float)data->height, -100.0f, 100.0f);
-		//	while (gs_effect_loop(data->composite_effect, "Draw"))
-		//		gs_draw_sprite(texture, 0, data->width,
-		//			       data->height);
-		//	gs_texrender_end(data->composite_render);
-		//}
-		//texture = gs_texrender_get_texture(data->composite_render);
-		//gs_texrender_destroy(source_render);
-		//gs_blend_state_pop();
 
 		const enum gs_color_space context_space =
 			obs_source_get_color_space(
@@ -2566,7 +3019,6 @@ gs_texture_t *blend_composite(gs_texture_t *texture,
 				       data->height)) {
 
 			set_blending_parameters();
-			//gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 			gs_ortho(0.0f, (float)data->width, 0.0f,
 				 (float)data->height, -100.0f, 100.0f);
 			obs_source_process_filter_end(data->context,
@@ -2574,10 +3026,15 @@ gs_texture_t *blend_composite(gs_texture_t *texture,
 						      data->width,
 						      data->height);
 			gs_texrender_end(data->composite_render);
+			gs_blend_state_pop();
 		}
-		texture = gs_texrender_get_texture(data->composite_render);
-		gs_texrender_destroy(source_render);
-		gs_blend_state_pop();
+		gs_texture_t *comp_tex =
+			gs_texrender_get_texture(data->composite_render);
+		if (comp_tex) {
+			texture = comp_tex;
+		}
+	} else if (source) {
+		obs_source_release(source);
 	}
 	return texture;
 }
