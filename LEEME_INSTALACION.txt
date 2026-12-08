@@ -1,0 +1,46 @@
+==========================================================================
+  OBS COMPOSITE BLUR OPTIMIZED - GTX 1650 EDITION
+  Guia Rapida de Instalacion y Configuracion
+==========================================================================
+
+1. REQUISITOS
+   - Windows 10 / 11 de 64 bits
+   - OBS Studio 30 o superior (x64)
+
+2. INSTALACION SEGURA (CON RESPALDO AUTOMATICO)
+   Paso 1: Cerra OBS Studio por completo (verifica que no quede abierto en la bandeja).
+   Paso 2: Descomprime este archivo ZIP en cualquier carpeta (por ejemplo en Descargas).
+   Paso 3: Entra a la carpeta "scripts" y hace doble clic en:
+           INSTALAR.bat
+   Paso 4: Acepta el permiso de Administrador.
+
+   El instalador automaticamente:
+   - Verifica que OBS este cerrado.
+   - Guarda una copia de seguridad completa de tu plugin original en:
+     C:\OBS-Composite-Blur-Backup\<fecha_hora>\
+   - Instala la version optimizada en:
+     C:\ProgramData\obs-studio\plugins\obs-composite-blur\
+
+3. COMO VOLVER AL PLUGIN ORIGINAL (SI LO NECESITAS)
+   Paso 1: Cerra OBS Studio.
+   Paso 2: Entra a la carpeta "scripts" y hace doble clic en:
+           RESTAURAR_ORIGINAL.bat
+   Paso 3: Acepta el permiso de Administrador. Tu plugin anterior volvera exacto.
+
+4. CONFIGURACION RECOMENDADA PARA INTEL i5-9400F + NVIDIA GTX 1650 (4 GB)
+   Al agregar el filtro "Composite Blur" en OBS veras la seccion:
+   [ OBS PERFORMANCE MODE ]
+
+   Ya viene preconfigurado de fabrica en:
+   - Modo de Rendimiento : Modo Equilibrado (50%)  -> ~75% menos carga GPU/VRAM
+   - Algoritmo           : Kawase dual (Dual Kawase)
+   - Radio de desenfoque : 3.0 px (fluido y suave)
+   - Maximo de pasadas   : 6 (configurable)
+   - Limite de radio     : 40.0 px (configurable)
+
+   Si tu escena es muy pesada (juegos exigentes + camara + alertas):
+   -> Cambia a "Modo Rendimiento (25%)" para ahorrar ~94% de carga GPU/VRAM.
+
+   Si queres volver a los ajustes recomendados en cualquier momento:
+   -> Hace clic en "Restaurar valores predeterminados (GTX 1650)".
+==========================================================================
